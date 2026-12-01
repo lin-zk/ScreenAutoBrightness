@@ -1,0 +1,38 @@
+# 构建产物
+/build/
+/build-*/
+/release/*.zip
+/release/*.exe
+/*.exe
+/卸载-屏幕自动亮度.exe
+/bin/*.exe
+/bin/*.zip
+
+# 签名私钥与密码：绝不入库
+*.pfx
+*.p12
+*pfx-password*
+/sign/
+/build/sign/
+
+# 本机配置与运行状态
+/config.json
+/ui.json
+/status.json
+/override.json
+/pause.flag
+/stop.flag
+/show.flag
+/tray.log
+/log.txt
+/debug.log
+/bt.log
+/uitest*.log
+/注册信任-结果.txt
+
+# 开发临时文件
+/tmp/
+/vendor/
+*.tmp
+*.bak
+*.old
