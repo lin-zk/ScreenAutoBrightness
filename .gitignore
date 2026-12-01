@@ -1,8 +1,7 @@
 # 构建产物
 /build/
 /build-*/
-/release/*.zip
-/release/*.exe
+/release/
 /*.exe
 /卸载-屏幕自动亮度.exe
 /bin/*.exe

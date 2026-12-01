@@ -16,7 +16,7 @@
 
 ## 安装（Release）
 
-从 GitHub Releases 下载 `ScreenAutoBrightness-1.1.0-setup.exe`（仓库 `release/` 只保留校验值），双击安装：
+从 GitHub Releases 下载 `ScreenAutoBrightness-1.1.0-setup.exe`，双击安装：
 
 1. 选择安装位置，建议保留“开机自动启动”。
 2. 安装程序会复制文件、注册开机自启计划任务、添加防火墙出站阻断、建立快捷方式与卸载项。
@@ -26,7 +26,7 @@
 
 ```powershell
 Get-FileHash .\ScreenAutoBrightness-1.1.0-setup.exe -Algorithm SHA256
-# 与 release\SHA256SUMS.txt 对照
+# 与 GitHub Releases 里的 SHA256SUMS.txt 对照
 ```
 
 卸载：Windows 设置 → 应用 → 屏幕自动亮度；或运行安装目录下的 `卸载-屏幕自动亮度.exe`。
@@ -56,7 +56,7 @@ pwsh -File tools\prepare-camera.ps1 -FfmpegPath C:\ffmpeg\bin\ffmpeg.exe
 pwsh -File tools\build.ps1
 ```
 
-产物：
+本地构建产物（`release/` 已被 `.gitignore` 忽略，不进入 Git；发布时上传到 GitHub Releases）：
 
 ```text
 build\安装-屏幕自动亮度.exe          # 中间产物
@@ -124,8 +124,7 @@ ScreenAutoBrightness/
 ├─ launcher.ps1        注册/注销开机自启
 ├─ config.example.json 脱敏配置模板
 ├─ bin/                取帧组件（Release 提供，源码仓库不含大二进制）
-├─ tools/              构建与取帧组件准备脚本
-└─ release/            安装包与 SHA256
+└─ tools/              构建与取帧组件准备脚本
 ```
 
 数据流：
