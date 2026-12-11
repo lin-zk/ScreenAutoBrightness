@@ -353,11 +353,20 @@ public static class DdcCiBridge {
             }
             try {
                 IntPtr h = arr[0].hPhysicalMonitor;
+                // 能力位只是判据之一，不能一票否决。不少廉价 HDMI 屏对 GetMonitorCapabilities
+                // 直接失败（或返回 caps=0，能力串也读不出来），但 VCP 0x10 读写完全正常；
+                // 以 caps 为准会把这类屏整条 DDC 通道判死，用户看到的就是"这块屏不支持 DDC"。
+                // 改为：caps 不成时用"亮度能否读到"决定能不能写，写入仍由回读一致验收，
+                // 写不进去必然报 READBACK_MISMATCH，不存在把失败当成功的盲写。
                 uint caps, temps;
-                if (!GetMonitorCapabilities(h, out caps, out temps)) { r["Why"] = "CAPS_FAIL"; r["Err"] = Marshal.GetLastWin32Error(); return true; }
-                if ((caps & MC_CAPS_BRIGHTNESS) == 0) { r["Why"] = "UNSUPPORTED"; r["Err"] = ERROR_NOT_SUPPORTED; return true; }
+                bool capsOk = GetMonitorCapabilities(h, out caps, out temps);
+                r["CapsResolved"] = capsOk ? ((caps & MC_CAPS_BRIGHTNESS) != 0 ? "CAPS_OK" : "CAPS_NO_BRIGHTNESS_BIT") : "CAPS_FAIL_BUT_VCP_READ";
                 uint mn, cur, mx;
-                if (!GetMonitorBrightness(h, out mn, out cur, out mx)) { r["Why"] = "READ_FAIL"; r["Err"] = Marshal.GetLastWin32Error(); return true; }
+                if (!GetMonitorBrightness(h, out mn, out cur, out mx)) {
+                    r["Why"] = capsOk ? ((caps & MC_CAPS_BRIGHTNESS) == 0 ? "UNSUPPORTED" : "READ_FAIL") : "CAPS_FAIL";
+                    r["Err"] = capsOk ? Marshal.GetLastWin32Error() : ERROR_NOT_SUPPORTED;
+                    return true;
+                }
                 r["Before"] = cur; r["Min"] = mn; r["Max"] = mx;
                 uint clamped = value;
                 if (clamped < mn) clamped = mn;
@@ -528,8 +537,11 @@ function Get-DdcCiClassification {
     $capsHex = '0x{0:X8}' -f [uint32]$M.Caps
     # Write-Log 来自 Util：本模块单独导入时没有它，若无守卫就会在判定路径上抛错，
     # 把一次本来成功的探测搞成失败（模块级静默失败比功能缺失更难查，同 DllOk 那条教训）。
-    if (Get-Command Write-Log -ErrorAction SilentlyContinue) {
+    # 只在首次进入这个分支时记一条：拓扑每轮都会重探，重复写同一句会把日志淹掉，
+    # 反而看不出亮度何时真正开始变化。
+    if (-not $script:CapsMismatchLogged -and (Get-Command Write-Log -ErrorAction SilentlyContinue)) {
       Write-Log "DDC/CI：能力位不含 MC_CAPS_BRIGHTNESS(caps=$capsHex) 但亮度 VCP 实测成功，以实测为准" -Level warn
+      $script:CapsMismatchLogged = $true
     }
   }
   if (-not $M.BrightOk) {
@@ -589,10 +601,11 @@ function Get-DdcCiTopology {
       Tech = [uint32]$m.Tech; TechOk = [bool]$m.TechOk
       VcpOk = [bool]$m.VcpOk; VcpCurrent = [uint32]$m.VcpCurrent; VcpMax = [uint32]$m.VcpMax; VcpErr = [int]$m.VcpErr
       CapsString = "$($m.CapsStr)"; CapsStringOk = [bool]$m.CapsStrOk; CapsStringErr = [int]$m.CapsStrErr
-      # CanWrite 不能只看 State='OK'：C# 写入路径 SetBrightness 第一步就是
-      # GetMonitorCapabilities，caps 查询失败的屏即使亮度读得到也写不进去（Why=CAPS_FAIL）。
-      # 把这种屏标成可写，主循环就会发起一次注定失败的写入并谎报成功路径已验证。
-      CanWrite = (($c.State -eq 'OK') -and [bool]$m.CapsOk)
+      # CanWrite 不能只看 State='OK'，也不能只看 caps：
+      #   caps 查询失败、但 VCP 0x10 亮度确实读到（Max>0）的屏，写入路径已改为
+      #   "读得到就允许写、写完回读验收"，这类屏必须标成可写，否则整条 DDC 通道会被静默跳过，
+      #   用户看到的就是"这块屏不支持 DDC/CI"，而其实是可以调的。
+      CanWrite = (($c.State -eq 'OK') -and ([bool]$m.CapsOk -or ([bool]$m.VcpOk -and [uint32]$m.VcpMax -gt 0)))
       # 五层独立证据一并带出：分类只有一个 State，但"哪几层通"才是可行动的信息。
       # 例如 caps 查询不合规而亮度 VCP 其实能读写的屏，只看 State 会误判成整条通道死了。
       # ⚠ 必须在这里统一构造，不能在分类器的各个 return 里附带：
