@@ -187,6 +187,145 @@ namespace ScreenAutoBrightness
             }
             catch { return false; }
         }
+
+        // ── DDC/CI 通道（非 HDR 外接屏）─────────────────────────────────
+        // 与 lib\DdcCi.psm1 走同一套 VCP 0x10，但这里是进程内直写：
+        // 引擎被拖动临时终止时，外接屏仍然跟手，不再等引擎下一拍。
+        [StructLayout(LayoutKind.Sequential)]
+        struct RECT { public int left, top, right, bottom; }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct MONITORINFOEX
+        {
+            public int cbSize;
+            public RECT rcMonitor, rcWork;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szDevice;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct PHYSICAL_MONITOR
+        {
+            public IntPtr hPhysicalMonitor;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string szPhysicalMonitorDescription;
+        }
+
+        delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdc, IntPtr rect, IntPtr data);
+
+        [DllImport("user32.dll")]
+        static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc cb, IntPtr data);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFOEX info);
+        [DllImport("dxva2.dll", SetLastError = true)]
+        static extern bool GetNumberOfPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, out uint number);
+        [DllImport("dxva2.dll", SetLastError = true)]
+        static extern bool GetPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, uint arraySize, [Out] PHYSICAL_MONITOR[] array);
+        [DllImport("dxva2.dll", SetLastError = true)]
+        static extern bool SetVCPFeature(IntPtr hPhysicalMonitor, byte code, uint value);
+        [DllImport("dxva2.dll", SetLastError = true)]
+        static extern bool GetVCPFeatureAndVCPFeatureReply(IntPtr hPhysicalMonitor, byte code,
+            out uint codeType, out uint current, out uint max);
+        [DllImport("dxva2.dll")]
+        static extern bool DestroyPhysicalMonitors(uint arraySize, [In] PHYSICAL_MONITOR[] array);
+
+        const byte VcpBrightness = 0x10;
+
+        static IntPtr FindHMonitor(string gdi)
+        {
+            IntPtr found = IntPtr.Zero;
+            if (string.IsNullOrEmpty(gdi)) return found;
+            try
+            {
+                EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr h, IntPtr hdc, IntPtr r, IntPtr d)
+                {
+                    MONITORINFOEX mi = new MONITORINFOEX();
+                    mi.cbSize = Marshal.SizeOf(typeof(MONITORINFOEX));
+                    mi.szDevice = "";
+                    if (GetMonitorInfo(h, ref mi) && string.Equals(mi.szDevice, gdi, StringComparison.OrdinalIgnoreCase))
+                    {
+                        found = h;
+                        return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return found;
+        }
+
+        static PHYSICAL_MONITOR[] OpenPhysical(IntPtr hMonitor, out uint count)
+        {
+            count = 0;
+            try
+            {
+                if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hMonitor, out count) || count == 0) return null;
+                PHYSICAL_MONITOR[] arr = new PHYSICAL_MONITOR[count];
+                for (int i = 0; i < arr.Length; i++)
+                {
+                    arr[i].hPhysicalMonitor = IntPtr.Zero;
+                    arr[i].szPhysicalMonitorDescription = "";
+                }
+                if (!GetPhysicalMonitorsFromHMONITOR(hMonitor, count, arr)) { count = 0; return null; }
+                return arr;
+            }
+            catch { count = 0; return null; }
+        }
+
+        public static bool DdcRead(string gdi, out int cur, out int max)
+        {
+            cur = 0; max = 0;
+            IntPtr hm = FindHMonitor(gdi);
+            if (hm == IntPtr.Zero) return false;
+            uint n;
+            PHYSICAL_MONITOR[] arr = OpenPhysical(hm, out n);
+            if (arr == null) return false;
+            try
+            {
+                uint t, c, m;
+                if (!GetVCPFeatureAndVCPFeatureReply(arr[0].hPhysicalMonitor, VcpBrightness, out t, out c, out m)) return false;
+                if (m == 0) return false;
+                cur = (int)c; max = (int)m;
+                return true;
+            }
+            catch { return false; }
+            finally { try { if (n > 0) DestroyPhysicalMonitors(n, arr); } catch { } }
+        }
+
+        // 写完必须回读一致才算成功：DDC 写失败时驱动常常照样返回 TRUE，
+        // 只信回读结果，避免"界面显示成功、屏幕没动"。
+        public static bool DdcWrite(string gdi, int pct, out int before, out int after)
+        {
+            before = -1; after = -1;
+            IntPtr hm = FindHMonitor(gdi);
+            if (hm == IntPtr.Zero) return false;
+            uint n;
+            PHYSICAL_MONITOR[] arr = OpenPhysical(hm, out n);
+            if (arr == null) return false;
+            try
+            {
+                uint t, cur, max;
+                if (!GetVCPFeatureAndVCPFeatureReply(arr[0].hPhysicalMonitor, VcpBrightness, out t, out cur, out max) || max == 0) return false;
+                before = (int)cur;
+                if (pct < 0) pct = 0;
+                if (pct > 100) pct = 100;
+                uint target = (uint)Math.Round(pct / 100.0 * max, MidpointRounding.AwayFromZero);
+                if (!SetVCPFeature(arr[0].hPhysicalMonitor, VcpBrightness, target)) return false;
+                int tol = Math.Max(1, (int)Math.Round(max * 0.03));
+                for (int i = 0; i < 8; i++)
+                {
+                    try { Thread.Sleep(i == 0 ? 60 : 40); } catch { }
+                    uint t2, c2, m2;
+                    if (GetVCPFeatureAndVCPFeatureReply(arr[0].hPhysicalMonitor, VcpBrightness, out t2, out c2, out m2))
+                    {
+                        after = (int)c2;
+                        if (Math.Abs(after - (int)target) <= tol) return true;
+                    }
+                }
+                return after >= 0 && Math.Abs(after - (int)target) <= tol;
+            }
+            catch { return false; }
+            finally { try { if (n > 0) DestroyPhysicalMonitors(n, arr); } catch { } }
+        }
     }
 
     public static class Sys

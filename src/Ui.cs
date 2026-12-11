@@ -84,6 +84,11 @@ namespace ScreenAutoBrightness
         System.Windows.Controls.Slider _inSlider, _exSlider;
         int _extPeakNits;          // EDID 里读到的面板峰值，仅用于展示；可调上限仍是 Windows 的 480 nits
         bool _extDdc;              // 当前外接屏走 DDC/CI（非 HDR）
+        string _extGdi = "";       // 主外接屏的 GDI 设备名，DDC 直写用
+        bool _extDdcLast;
+        string _extGdiLast = "";
+        static readonly Dictionary<string, bool> _ddcProbe = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, DateTime> _ddcProbeAt = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         bool _extPeakAsked;
         ToggleButton _autoToggle, _startupToggle, _nightToggle;
         TextBlock _restoreLink;
@@ -230,7 +235,7 @@ namespace ScreenAutoBrightness
                 if (!_dragging) BeginDragAdjust();
                 int pct = (int)Math.Round(_exSlider.Value);
                 _exValue.Text = pct + "%";
-                PreviewExternal(ExtPctToNits(pct));
+                if (_extDdc) PreviewExternalPct(pct); else PreviewExternal(ExtPctToNits(pct));
             };
             _exSlider.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler(delegate { if (!_loading) CommitExternal(); }));
             _exSlider.PreviewMouseLeftButtonUp += delegate { if (!_loading) CommitExternal(); };
@@ -500,6 +505,12 @@ namespace ScreenAutoBrightness
         // 与引擎的 override 文件通道彻底解耦，所以不会出现"写了值还要等采样"。
         void PreviewInternal(int v) { Preview(v, null); }
         void PreviewExternal(int n) { Preview(null, n); }
+        void PreviewExternalPct(int pct)
+        {
+            TouchUi();
+            Direct.SetDdcTarget(_extGdi);
+            Direct.Push(null, null, pct);
+        }
         void Preview(int? pct, int? nits)
         {
             TouchUi();
@@ -945,8 +956,20 @@ namespace ScreenAutoBrightness
             DisplayRow first = ext[0];
             _primaryExtKey = first.Key;
             _exCard.Visibility = Visibility.Visible;
+            _extGdi = first.SourceGdi ?? "";
+            if (_extGdi.Length == 0) _extGdi = GuessExternalGdi();
             _extDdc = string.Equals(first.Method, "ddc", StringComparison.OrdinalIgnoreCase);
-            string sub = (first.Name.Length > 0 ? first.Name : "外接屏") + (first.Method == "hdr" ? " · HDR" : first.Method == "ddc" ? " · DDC" : "");
+            // 引擎没跑时 status 里没有 method，不能因为“不知道”就把非 HDR 屏按白电平处理：
+            // 直接探一次 VCP 0x10，读得到亮度就按 DDC/CI 走。
+            if (!_extDdc && !string.Equals(first.Method, "hdr", StringComparison.OrdinalIgnoreCase) && _extGdi.Length > 0)
+                _extDdc = ExtSupportsDdc(_extGdi);
+            if (_extDdc != _extDdcLast || _extGdi != _extGdiLast)
+            {
+                Sys.Log("外接屏通道：" + (_extDdc ? "DDC/CI 直写" : "HDR 白电平") + "（" + _extGdi + "）");
+                _extDdcLast = _extDdc;
+                _extGdiLast = _extGdi;
+            }
+            string sub = (first.Name.Length > 0 ? first.Name : "外接屏") + (first.Method == "hdr" ? " · HDR" : _extDdc ? " · DDC" : "");
             _exSub.Text = sub;
             if (_extPeakNits == 0 && !_extPeakAsked && first.Name.Length > 0)
             {
@@ -995,6 +1018,46 @@ namespace ScreenAutoBrightness
             }
         }
 
+        // 只探 VCP 0x10，结果按设备名缓存：读得到亮度就说明这块屏支持 DDC/CI。
+        // 失败结果只缓存 20 秒——屏幕休眠/拔插后会短暂读不到，不能一次失败就永久降级成白电平屏。
+        bool ExtSupportsDdc(string gdi)
+        {
+            bool hit;
+            DateTime at;
+            lock (_ddcProbe)
+            {
+                if (_ddcProbe.TryGetValue(gdi, out hit))
+                {
+                    if (hit) return true;
+                    if (_ddcProbeAt.TryGetValue(gdi, out at) && (DateTime.Now - at).TotalSeconds < 20) return false;
+                }
+            }
+            int cur, max;
+            bool ok = Bright.DdcRead(gdi, out cur, out max);
+            lock (_ddcProbe) { _ddcProbe[gdi] = ok; _ddcProbeAt[gdi] = DateTime.Now; }
+            Sys.Log("外接屏 DDC 探测 " + gdi + "：" + (ok ? "可用（亮度 " + cur + "/" + max + "）" : "不可用"));
+            return ok;
+        }
+
+        // status 缺失时推断主外接屏的 GDI 名：排除已知的内置屏，优先非主屏。
+        string GuessExternalGdi()
+        {
+            try
+            {
+                string internalGdi = "";
+                foreach (DisplayRow r in _displayRows) if (r.Kind == "internal") internalGdi = r.SourceGdi ?? "";
+                System.Windows.Forms.Screen other = null;
+                foreach (System.Windows.Forms.Screen s in System.Windows.Forms.Screen.AllScreens)
+                {
+                    if (internalGdi.Length > 0 && string.Equals(s.DeviceName, internalGdi, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (s.Primary && internalGdi.Length == 0) continue;
+                    if (other == null) other = s;
+                }
+                return other != null ? other.DeviceName : "";
+            }
+            catch { return ""; }
+        }
+
         PercentEditor InstallPercentEditor(TextBlock old, Action<int> commit)
         {
             Panel parent = old.Parent as Panel;
@@ -1025,7 +1088,7 @@ namespace ScreenAutoBrightness
             TouchUi();
             _loading = true; _exSlider.Value = v; _loading = false;
             _exValue.Text = v + "%";
-            ApplyUserValue(null, ExtPctToNits(v));
+            if (_extDdc) ApplyUserValue(null, null, v); else ApplyUserValue(null, ExtPctToNits(v));
         }
 
         void AttachCardInteraction(Border card, Action<int> nudge)
@@ -1116,6 +1179,12 @@ namespace ScreenAutoBrightness
             {
                 // DDC 屏没有 HDR 的 nits 语义，手动值用百分比一次性交给引擎写入。
                 try { File.WriteAllText(Paths.Override, "{\"extPct\":" + extPct.Value + "}", new UTF8Encoding(true)); } catch { }
+                // 引擎被拖动终止时没人读 override，这里必须同时进程内直写一块，手动调节才真正跟手。
+                if (extPct.Value >= 0 && _extGdi.Length > 0)
+                {
+                    Direct.SetDdcTarget(_extGdi);
+                    Direct.Push(null, null, extPct.Value);
+                }
             }
 
             _lastCommit = DateTime.Now;
@@ -1358,6 +1427,13 @@ namespace ScreenAutoBrightness
             {
                 bias = pct - (row.BasePct ?? pct);
                 val = pct;
+                // 非 HDR 的第二块外接屏同样进程内直写，不等引擎
+                if (!string.IsNullOrEmpty(row.SourceGdi))
+                {
+                    int b0, a0;
+                    if (!Bright.DdcWrite(row.SourceGdi, pct, out b0, out a0))
+                        Sys.Log("逐屏 DDC 直写失败：" + row.SourceGdi + " → " + pct + "%（回读 " + (a0 >= 0 ? a0.ToString() : "读不到") + "）");
+                }
             }
             _cfg.displayBias[row.Key] = bias;
             if (row.Key == _primaryExtKey) _cfg.externalBias = bias;
@@ -1829,7 +1905,8 @@ namespace ScreenAutoBrightness
             _inSlider.Value = pct; _inValue.Text = pct + "%";
             if (hasExt) { _exSlider.Value = extPct; _exValue.Text = extPct + "%"; }
             _loading = false;
-            ApplyUserValue(pct, hasExt ? (int?)nits : null);
+            // DDC 屏滚轮走百分比，HDR 屏才换算成白电平 nits
+            ApplyUserValue(pct, (hasExt && !_extDdc) ? (int?)nits : null, (hasExt && _extDdc) ? (int?)extPct : null);
         }
 
         public void OpenAdvanced()
@@ -1855,7 +1932,7 @@ namespace ScreenAutoBrightness
             MessageBox.Show(
                 AppInfo.Product + "  v" + AppInfo.Version + "\r\n构建 " + AppInfo.BuildDate + " · " + AppInfo.Publisher + "\r\n\r\n" +
                 "设备没有光线传感器，程序用内置摄像头当测光表：取一帧、算灰度，映射成目标亮度。\r\n" +
-                "内置屏走系统背光；外接屏在 HDR 下调节 Windows「SDR 内容亮度」。\r\n" +
+                "内置屏走系统背光；外接屏 HDR 时调 Windows「SDR 内容亮度」，非 HDR 时走 DDC/CI 背光。\r\n" +
                 "外接屏滑杆用百分比表示这段可调范围：1% ≈ 80 nits，100% = 480 nits；面板峰值从 EDID 读取，仅作参考。\r\n\r\n" +
                 "画面只在内存里算一个数值，不保存、不上传；程序没有任何联网代码。",
                 "关于 " + AppInfo.Product, MessageBoxButton.OK, MessageBoxImage.Information);
@@ -1878,12 +1955,13 @@ namespace ScreenAutoBrightness
     static class Direct
     {
         static readonly object Gate = new object();
-        static int _pendingPct = -1, _pendingNits = -1;
+        static int _pendingPct = -1, _pendingNits = -1, _pendingExt = -1;
         static uint _luidLow, _targetId;
         static int _luidHigh;
         static bool _hdr, _running;
         static bool _hold;
-        static int _lastPct = -1, _lastNits = -1;
+        static int _lastPct = -1, _lastNits = -1, _lastExt = -1;
+        static string _ddcGdi = "";
 
         public static void SetTarget(Dictionary<string, object> st)
         {
@@ -1898,12 +1976,19 @@ namespace ScreenAutoBrightness
             catch { }
         }
 
-        public static void Push(int? pct, int? nits)
+        // 非 HDR 外接屏走 DDC 直写：只要知道设备名就能写，引擎在不在都不影响跟手。
+        public static void SetDdcTarget(string gdi)
+        {
+            lock (Gate) { _ddcGdi = gdi ?? ""; }
+        }
+
+        public static void Push(int? pct, int? nits, int? extPct = null)
         {
             lock (Gate)
             {
                 if (pct.HasValue) { _pendingPct = pct.Value; _lastPct = pct.Value; }
                 if (nits.HasValue) { _pendingNits = nits.Value; _lastNits = nits.Value; }
+                if (extPct.HasValue) { _pendingExt = extPct.Value; _lastExt = extPct.Value; }
                 if (_running) return;
                 _running = true;
             }
@@ -1924,31 +2009,39 @@ namespace ScreenAutoBrightness
         {
             while (true)
             {
-                int pct, nits;
+                int pct, nits, ext;
                 uint low, tid;
                 int high;
                 bool hdr, hold, repeat;
+                string gdi;
                 lock (Gate)
                 {
                     hold = _hold;
                     repeat = false;
-                    if (_pendingPct >= 0 || _pendingNits >= 0)
+                    if (_pendingPct >= 0 || _pendingNits >= 0 || _pendingExt >= 0)
                     {
-                        pct = _pendingPct; nits = _pendingNits;
-                        _pendingPct = -1; _pendingNits = -1;
+                        pct = _pendingPct; nits = _pendingNits; ext = _pendingExt;
+                        _pendingPct = -1; _pendingNits = -1; _pendingExt = -1;
                     }
-                    else if (hold && (_lastPct >= 0 || _lastNits >= 0))
+                    else if (hold && (_lastPct >= 0 || _lastNits >= 0 || _lastExt >= 0))
                     {
-                        pct = _lastPct; nits = _lastNits;
+                        pct = _lastPct; nits = _lastNits; ext = _lastExt;
                         repeat = true;
                     }
                     else { _running = false; return; }
-                    low = _luidLow; high = _luidHigh; tid = _targetId; hdr = _hdr;
+                    low = _luidLow; high = _luidHigh; tid = _targetId; hdr = _hdr; gdi = _ddcGdi;
                 }
                 bool ok = true;
                 if (pct >= 0) ok &= Bright.SetInternal(pct);
                 if (nits >= 0 && hdr && tid != 0) ok &= Bright.SetWhite(nits, low, high, tid);
-                if (!ok && pct >= 0) Sys.Log("直写亮度失败：pct=" + pct + " nits=" + nits);
+                if (ext >= 0 && gdi.Length > 0)
+                {
+                    int before, after;
+                    bool w = Bright.DdcWrite(gdi, ext, out before, out after);
+                    ok &= w;
+                    if (!w) Sys.Log("DDC 直写失败：" + gdi + " → " + ext + "%，回读 " + (after >= 0 ? after.ToString() : "读不到") + "（写前 " + (before >= 0 ? before.ToString() : "读不到") + "）");
+                }
+                if (!ok && pct >= 0) Sys.Log("直写亮度失败：pct=" + pct + " nits=" + nits + " ext=" + ext);
                 if (repeat) { try { System.Threading.Thread.Sleep(150); } catch { } }
             }
         }
